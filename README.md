@@ -1,3 +1,5 @@
+[**⬇ 下载免安装版 v1.0（6 MB，解压都不用，双击就跑）**](https://github.com/buyicxp/window-gardener/releases/latest)
+
 # 窗口园丁 · 小猫园丁
 
 一只戴草帽的黑猫住在你窗口的上沿，顺手替你照看一排窗台小花。
