@@ -789,6 +789,47 @@ static void ConfigPath(WCHAR* out, int n) {
     lstrcatW(out, L"\\窗口园丁\\config.ini");
 }
 
+// 把 "30:7:2 75:6:2 ..." 解析成 g_flowerPlan（LoadConfig 与"改动前补读磁盘"共用）
+static void ParsePlanText(const WCHAR* plan) {
+    g_flowerPlan.clear();
+    WCHAR* p = (WCHAR*)plan;
+    while (*p) {
+        while (*p == L' ') ++p;
+        if (!*p) break;
+        int u = _wtoi(p);
+        WCHAR* c = p;
+        while (*c && *c != L':' && *c != L' ') ++c;
+        int sp = -1, st = 2;
+        if (*c == L':') {
+            sp = _wtoi(c + 1);
+            WCHAR* c2 = c + 1;
+            while (*c2 && *c2 != L':' && *c2 != L' ') ++c2;
+            if (*c2 == L':') st = _wtoi(c2 + 1);
+        }
+        while (*p && *p != L' ') ++p;
+        // u 可以大于 1（千分比超过 1000）：那一片是花园条右侧光长草的区域
+        if (sp >= 0 && sp < kFlowerCount && u >= 30 && u <= 1100)
+            g_flowerPlan.push_back(FlowerPlan{ u / 1000.0, sp, std::max(0, std::min(2, st)) });
+    }
+    std::sort(g_flowerPlan.begin(), g_flowerPlan.end(),
+              [](const FlowerPlan& a, const FlowerPlan& b) { return a.u < b.u; });
+    g_planMode = !g_flowerPlan.empty();
+    Log("config plan n=%d", (int)g_flowerPlan.size());
+}
+
+// 种花/拔花前先补读磁盘上的花单。内存里没有、磁盘上有（旧版本或异常把内存写丢过），
+// 一律以磁盘为准；绝不能拿"当前窗口显示的那几朵"重建花单——窄窗口显示不全时，
+// 那样会把显示不下、暂时藏起来的花一起抹掉（用户报的"拔一朵，附近几朵全没了"就是这个）。
+static void EnsurePlanLoaded() {
+    if (g_planMode && !g_flowerPlan.empty()) return;
+    WCHAR path[MAX_PATH]; ConfigPath(path, MAX_PATH);
+    WCHAR plan[1024] = { 0 };
+    GetPrivateProfileStringW(L"flowers", L"plan", L"", plan, 1024, path);
+    if (!plan[0]) return;
+    ParsePlanText(plan);
+    Log("plan reloaded from disk n=%d", (int)g_flowerPlan.size());
+}
+
 static void LoadConfig() {
     WCHAR path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
@@ -820,36 +861,17 @@ static void LoadConfig() {
     // 用户自己种的花圃：plan=120:0 300:3 ...（u 存千分比，冒号后面是物种）
     WCHAR plan[1024] = { 0 };
     GetPrivateProfileStringW(L"flowers", L"plan", L"", plan, 1024, path);
-    if (plan[0]) {
-        g_flowerPlan.clear();
-        WCHAR* p = plan;
-        while (*p) {
-            while (*p == L' ') ++p;
-            if (!*p) break;
-            int u = _wtoi(p);
-            WCHAR* c = p;
-            while (*c && *c != L':' && *c != L' ') ++c;
-            int sp = -1, st = 2;
-            if (*c == L':') {
-                sp = _wtoi(c + 1);
-                WCHAR* c2 = c + 1;
-                while (*c2 && *c2 != L':' && *c2 != L' ') ++c2;
-                if (*c2 == L':') st = _wtoi(c2 + 1);
-            }
-            while (*p && *p != L' ') ++p;
-            // u 可以大于 1（千分比超过 1000）：那一片是花园条右侧光长草的区域
-            if (sp >= 0 && sp < kFlowerCount && u >= 30 && u <= 1100)
-                g_flowerPlan.push_back(FlowerPlan{ u / 1000.0, sp, std::max(0, std::min(2, st)) });
-        }
-        std::sort(g_flowerPlan.begin(), g_flowerPlan.end(),
-                  [](const FlowerPlan& a, const FlowerPlan& b) { return a.u < b.u; });
-        g_planMode = !g_flowerPlan.empty();
-        Log("config plan n=%d", (int)g_flowerPlan.size());
-    }
+    if (plan[0]) ParsePlanText(plan);
 }
 
 static void SaveConfig() {
     WCHAR path[MAX_PATH]; ConfigPath(path, MAX_PATH);
+    // 写之前先留一份上一版（config.ini.bak）：哪次写坏了还能从这儿捞回来
+    {
+        WCHAR bak[MAX_PATH]; lstrcpynW(bak, path, MAX_PATH);
+        lstrcatW(bak, L".bak");
+        CopyFileW(path, bak, FALSE);
+    }
     WCHAR dir[MAX_PATH]; lstrcpyW(dir, path);
     WCHAR* last = nullptr;
     for (WCHAR* p = dir; *p; ++p) if (*p == L'\\') last = p;
@@ -1705,6 +1727,8 @@ static int PlanIndexOf(double u) {
 // 第一次自己种/拔花：把当前这一排的样子收成计划，之后所有窗口都按它摆
 static void AdoptPlanFrom(Garden* g) {
     if (g_planMode || !g) return;
+    EnsurePlanLoaded();                 // 磁盘上已经有花单？那以磁盘为准，别用显示重建
+    if (g_planMode) return;
     g_flowerPlan.clear();
     for (auto& p : g->plants) g_flowerPlan.push_back(FlowerPlan{ p.u, p.sp, p.stage });
     std::sort(g_flowerPlan.begin(), g_flowerPlan.end(),
@@ -1777,9 +1801,10 @@ static bool RemoveFlowerAt(int idx) {
     Garden* g = g_gardenHost ? FindGarden(g_gardenHost) : nullptr;
     if (!g || idx < 0 || idx >= (int)g->plants.size()) return false;
     AdoptPlanFrom(g);
+    int n0 = (int)g_flowerPlan.size();
     int pi = PlanIndexOf(g->plants[idx].u);
     if (pi < 0) return false;
-    Log("flower removed u=%.3f sp=%d", g_flowerPlan[pi].u, g_flowerPlan[pi].sp);
+    Log("flower removed u=%.3f sp=%d plan %d -> %d", g_flowerPlan[pi].u, g_flowerPlan[pi].sp, n0, n0 - 1);
     g_flowerPlan.erase(g_flowerPlan.begin() + pi);
     if (g_flowerPlan.empty()) g_planMode = false;      // 拔光了就回到自动铺
     SaveConfig();
@@ -1802,10 +1827,11 @@ static void AdvanceGarden(Garden* g, double dt) {
             p.grow += dt / growTime;
             if (p.grow >= 1.0) {
                 p.grow = 0.0; ++p.stage; p.pop = 1.0;
-                // 计划里的长势跟着一起更新，重启以后不会退回嫩芽
+                // 计划里的长势跟着一起更新（只改内存；落盘由种/拔/换品种这些动作触发，
+                // 免得每长一级就整份重写一遍花单）
                 if (g_planMode) {
                     int pi = PlanIndexOf(p.u);
-                    if (pi >= 0) { g_flowerPlan[pi].st = p.stage; SaveConfig(); }
+                    if (pi >= 0) g_flowerPlan[pi].st = p.stage;
                 }
                 Log("grow stage=%d", p.stage);
             }
@@ -5170,6 +5196,14 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 7) {                                  // 调试：假装已下好新版，退出时走真实的替换流程（测更新用）
             UpdSimulateReady();
         }
+        if (w == 8) {                                  // 调试：把内存里的花单清空（模拟"内存丢花单"），测补读磁盘
+            g_flowerPlan.clear();
+            g_planMode = false;
+            Log("dbg plan cleared in memory");
+        }
+        if (w == 9) {                                  // 调试：直接拔第 7 朵，测"拔一朵只掉一朵"
+            RemoveFlowerAt(6);
+        }
         return 0;
     case WM_TRAYICON:
         if (LOWORD(l) == WM_RBUTTONUP) {
@@ -5700,6 +5734,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         RegisterHotKey(g_msg, 5, MOD_CONTROL | MOD_ALT, '3');
         RegisterHotKey(g_msg, 6, MOD_CONTROL | MOD_ALT, '4');
         RegisterHotKey(g_msg, 7, MOD_CONTROL | MOD_ALT, '7');   // 模拟"新版已下好"，测退出换件
+        RegisterHotKey(g_msg, 8, MOD_CONTROL | MOD_ALT, '8');   // 模拟"内存丢花单"，测补读磁盘
+        RegisterHotKey(g_msg, 9, MOD_CONTROL | MOD_ALT, '9');   // 直接拔第 7 朵，测"只掉一朵"
     }
     MSG msg;
     bool running = true;
