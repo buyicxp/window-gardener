@@ -1809,9 +1809,11 @@ static bool RemoveFlowerAt(int idx) {
     if (g_flowerPlan.empty()) g_planMode = false;      // 拔光了就回到自动铺
     SaveConfig();
     g->plants.erase(g->plants.begin() + idx);
-    int wDip = (int)((double)g_gStripW * 96.0 / g_dpi);
-    LayoutGarden(g, wDip);
+    // 关键：这里**不重排**。重排会把"窄窗口下挤不下、本来没显示的"那几株补进空出来的位置，
+    // 用户看到的就是"拔掉一朵、原地又长出一朵"（报障原文）。拔一朵就该只少一朵，其余原位不动；
+    // 等窗口真的变宽/变窄（g_forceLayout）时再按花单重排，那时候补位是正常的。
     g_job = 0; g_jobPlant = -1; SetPourFront(false);
+    Log("flower removed done plants=%d plan=%d", (int)g->plants.size(), (int)g_flowerPlan.size());
     return true;
 }
 
