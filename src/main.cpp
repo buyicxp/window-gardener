@@ -1739,27 +1739,31 @@ static void AdoptPlanFrom(Garden* g) {
 
 // 这条园子现在最多种几朵（按最小株距算）
 static int PlanMaxCount() {
+    // 一整条草坪从左到右能摆几朵：跟 LayoutGarden 用的是同一个 band 和同一个株距，
+    // 这样"还能种几朵"和"画出来几朵"才是一回事。以前额外乘了 PlantUMaxPx()（那是右端留白用的），
+    // 结果窄窗口下算出来只有 3 朵，明明摆着 7 朵、中间还有大片空位，却一直提示"挤满了"。
     double bandDip = std::max(60.0, (double)g_bandW * 96.0 / g_dpi);
-    // 可用宽度不是整条 band，而是"最左边到最右边还能摆花的那一段"（右侧那片草也算）
-    double usableDip = bandDip * PlantUMaxPx();
-    // 按"最小株距 + 6px 让位余量"算：挤的时候是真的挤不下，不是靠上限拦
-    return std::max(2, (int)std::floor(usableDip / (kPlantMinGapDip + 6.0)));
+    return std::max(2, (int)std::floor(bandDip / kPlantMinGapDip) + 1);
 }
 
 static bool PlantNewFlower(double u, int sp) {
     Garden* g = g_gardenHost ? FindGarden(g_gardenHost) : nullptr;
     if (!g) return false;
     AdoptPlanFrom(g);
+    // 上限按"这块草坪上真的摆着的几朵"算，不是按花单条数算：
+    // 花单是宽的窗口里种的，窗口缩窄后有一半根本没显示（§48 之后拔掉也不重排），
+    // 拿花单条数去卡，就会出现"明明一大片空地却说挤满了"。
     int maxN = PlanMaxCount();
-    if ((int)g_flowerPlan.size() >= maxN) {
-        Log("plant refused: full n=%d max=%d", (int)g_flowerPlan.size(), maxN);
+    if ((int)g->plants.size() >= maxN) {
+        Log("plant refused: full shown=%d max=%d plan=%d", (int)g->plants.size(), maxN, (int)g_flowerPlan.size());
         return false;
     }
     double bandDip = std::max(60.0, (double)g_bandW * 96.0 / g_dpi);
     double uMax = PlantUMaxPx();
     double gapDip = kPlantMinGapDip;
+    // 同理，株距只跟"看得见的这几朵"比；花单里那些藏起来的条目不该拦着用户在空处种花
     auto fits = [&](double c) {
-        for (auto& it : g_flowerPlan)
+        for (auto& it : g->plants)
             if (std::fabs(it.u - c) * bandDip < gapDip) return false;
         return true;
     };
@@ -1783,17 +1787,17 @@ static bool PlantNewFlower(double u, int sp) {
     std::sort(g_flowerPlan.begin(), g_flowerPlan.end(),
               [](const FlowerPlan& a, const FlowerPlan& b) { return a.u < b.u; });
     SaveConfig();
-    // 立刻把这一排重排出来，新种的那朵从嫩芽开始（用户要的就是"种下去慢慢长"）
-    int wDip = (int)((double)g_gStripW * 96.0 / g_dpi);
-    LayoutGarden(g, wDip);
-    int ni = PlanIndexOf(uu);
-    if (ni >= 0 && ni < (int)g->plants.size()) {
-        PlantInst& p = g->plants[ni];
-        p.stage = 0; p.water = 1.0; p.grow = 0.0; p.pop = 1.0;
-    }
+    // 跟拔掉一样：只把这一株插进去，不整排重排——重排会让本来藏着的花换一遍，
+    // 看着就是"种一朵，旁边那朵突然变成别的了"。窗口变宽变窄时再整体按花单摆。
+    int ni = 0;
+    while (ni < (int)g->plants.size() && g->plants[ni].u < uu) ++ni;
+    PlantInst np{};
+    np.u = uu; np.sp = sp;
+    np.stage = 0; np.water = 1.0; np.grow = 0.0; np.pop = 1.0; np.yJit = 0.0;
+    g->plants.insert(g->plants.begin() + ni, np);
     g_job = 0; g_jobPlant = -1; SetPourFront(false);   // 行列变了，手上那趟活作废
     g_nextJobTime = GetTickCount64();      // 猫一会儿就来给新苗浇水
-    Log("planted u=%.3f sp=%d idx=%d n=%d max=%d", uu, sp, ni, (int)g->plants.size(), maxN);
+    Log("planted u=%.3f sp=%d idx=%d shown=%d plan=%d max=%d", uu, sp, ni, (int)g->plants.size(), (int)g_flowerPlan.size(), maxN);
     return true;
 }
 
@@ -4888,7 +4892,7 @@ static void DrawFlowerPicker() {
     RECT hint = { PDIP(18), H - PDIP(34), W - PDIP(88), H - PDIP(10) };
     if (g_fpMode) {
         Garden* g0 = g_gardenHost ? FindGarden(g_gardenHost) : nullptr;
-        int now = g_planMode ? (int)g_flowerPlan.size() : (g0 ? (int)g0->plants.size() : 0);
+        int now = g0 ? (int)g0->plants.size() : 0;
         int cap = PlanMaxCount();
         WCHAR t[64];
         if (g_fpWarn) {
