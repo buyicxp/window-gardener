@@ -6,6 +6,8 @@
 
 纯平涂 2D 卡通（不要 3D、不写实），**单个 exe 约 9.8 MB，静态链接、免安装、免运行库、普通权限即可**，双击就跑。
 
+> 不在 Windows 上？有 **Linux / 统信 UOS 移植**（Python + X11，不需要编译），见 [port-linux/](port-linux/README.md)。
+
 ![爬墙](screenshots/02-climb.png)
 
 ## 它会做什么

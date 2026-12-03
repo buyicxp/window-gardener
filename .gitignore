@@ -11,5 +11,9 @@ dist/
 *.tmp
 _*.png
 
+# Python（port-linux）
+__pycache__/
+*.pyc
+
 # 根目录那份技术文档只是本地副本（仓库里用 docs/技术接入说明.md）
 技术接入说明.md
