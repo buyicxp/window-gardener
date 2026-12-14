@@ -575,104 +575,175 @@ static void DilateMask(const std::vector<unsigned char>& in, std::vector<unsigne
     }
 }
 
-// 圣诞帽的几何：以帽檐为 u 轴、背离身体为 v 轴，画尖顶 + 白毛边 + 白毛球
-// 结果直接写进 d（直通 RGBA、未预乘）。hat = 原草帽像素，已经长出 kSantaPad 的透明在顶上
-static void DrawSantaHat(unsigned char* d, int w, int h,
+// 圣诞帽的几何（离线原型 check_v5 的 C++ 移植）
+// 帽子永远"水平佩戴"：u 轴 = 图像水平，v 轴 = 向上。坐标一律用 u/v，别和像素 x/y 混。
+// 参数（乘以帽檐宽 HatW）：毛边半宽 0.33 / 毛边厚 0.16 / 帽身高 0.60 / 帽尖偏 -0.22 / 毛球 0.095
+static const double kHatHW2 = 0.33;
+static const double kHatBandH = 0.16;
+static const double kHatConeH = 0.60;
+static const double kHatTipU = -0.22;
+static const double kHatPomR = 0.095;
+static const double kHatBaseHW = 0.34;
+static const unsigned char kSantaOutline[3] = { 62, 44, 36 };
+static const unsigned char kSantaRedL[3] = { 214, 66, 58 };
+static const unsigned char kSantaRedD[3] = { 158, 32, 32 };
+static const unsigned char kSantaWhite[3] = { 250, 247, 241 };
+static const unsigned char kSantaWhiteD[3] = { 206, 201, 192 };
+static const unsigned char kSantaWhiteL[3] = { 255, 255, 252 };
+static const unsigned char kSantaFur[3] = { 26, 25, 26 };
+static const unsigned char kSantaSwL[3] = { 230, 96, 82 };
+static const unsigned char kSantaSwD[3] = { 192, 52, 48 };
+
+// 连通块（4 邻域），按面积从大到小
+static void FindBlobs(const std::vector<unsigned char>& m, int w, int h, int minSize,
+                      std::vector<std::vector<int> >* out) {
+    const size_t N = (size_t)w * h;
+    std::vector<unsigned char> seen(N, 0);
+    std::vector<int> stack, cur;
+    out->clear();
+    for (size_t i = 0; i < N; ++i) {
+        int ii = (int)i;
+        if (!m[ii] || seen[ii]) continue;
+        stack.assign(1, ii);
+        seen[ii] = 1;
+        cur.clear();
+        while (!stack.empty()) {
+            int c = stack.back(); stack.pop_back();
+            cur.push_back(c);
+            int x = c % w, y = c / w;
+            if (x > 0)     { int j = c - 1; if (m[j] && !seen[j]) { seen[j] = 1; stack.push_back(j); } }
+            if (x + 1 < w) { int j = c + 1; if (m[j] && !seen[j]) { seen[j] = 1; stack.push_back(j); } }
+            if (y > 0)     { int j = c - w; if (m[j] && !seen[j]) { seen[j] = 1; stack.push_back(j); } }
+            if (y + 1 < h) { int j = c + w; if (m[j] && !seen[j]) { seen[j] = 1; stack.push_back(j); } }
+        }
+        if ((int)cur.size() >= minSize) out->push_back(cur);
+    }
+    std::sort(out->begin(), out->end(),
+              [](const std::vector<int>& a, const std::vector<int>& b) { return a.size() > b.size(); });
+}
+
+// 帽子的局部坐标系 + 额头线 + 眼睛上沿（v 轴向上：v = cy - y）
+struct SantaFrame {
+    bool ok;
+    bool hasEye;
+    double cx, cy, hatW, hh, vfc, vEye;
+};
+
+static SantaFrame MakeSantaFrame(const std::vector<unsigned char>& hat,
+                                 const std::vector<unsigned char>& dark,
+                                 const std::vector<unsigned char>& white, int w, int h) {
+    SantaFrame f;
+    f.ok = false; f.hasEye = false;
+    f.cx = f.cy = f.hatW = f.hh = f.vfc = f.vEye = 0.0;
+    long n = 0;
+    double sx = 0, sy = 0;
+    int x0 = w, x1 = -1, y0 = h, y1 = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (hat[(size_t)y * w + x]) {
+                ++n; sx += x; sy += y;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+    if (n < 200) return f;
+    f.ok = true;
+    f.cx = sx / n; f.cy = sy / n;
+    f.hatW = std::max(1.0, (double)(x1 - x0 + 1));
+    f.hh = std::max(1.0, (double)(y1 - y0 + 1));
+    // 额头线：中央窄条里"最低"的帽檐像素（= 帽檐前沿，v = cy - y 越小越低）
+    const double halfW = 0.18 * f.hatW;
+    int yFront = y0;
+    for (int y = y1; y >= y0; --y)
+        for (int x = 0; x < w; ++x)
+            if (hat[(size_t)y * w + x] && std::fabs(x - f.cx) <= halfW && y > yFront) yFront = y;
+    f.vfc = f.cy - yFront;
+    // 眼睛上沿：白色大块 + 四周一圈被黑毛包住（排除爪垫、水壶）
+    std::vector<std::vector<int> > ws;
+    FindBlobs(white, w, h, 60, &ws);
+    for (size_t k = 0; k < ws.size(); ++k) {
+        std::vector<unsigned char> bm((size_t)w * h, 0);
+        for (size_t q = 0; q < ws[k].size(); ++q) bm[ws[k][q]] = 1;
+        std::vector<unsigned char> ring;
+        DilateMask(bm, &ring, w, h, 6);
+        long ringN = 0, darkN = 0;
+        for (int i = 0; i < w * h; ++i)
+            if (ring[i] && !bm[i]) { ++ringN; if (dark[i]) ++darkN; }
+        if (ringN == 0 || darkN * 100 < ringN * 55) continue;
+        double uMin = 1e9;
+        int yTop = h;
+        for (size_t q = 0; q < ws[k].size(); ++q) {
+            int x = ws[k][q] % w, y = ws[k][q] / w;
+            double du = std::fabs(x - f.cx);
+            if (du < uMin) uMin = du;
+            if (y < yTop) yTop = y;
+        }
+        if (uMin > 0.55 * f.hatW) continue;
+        double v = f.cy - yTop;
+        if (!f.hasEye || v > f.vEye) { f.vEye = v; f.hasEye = true; }
+    }
+    return f;
+}
+
+// 结果直接写进 d（直通 RGBA、未预乘）。hat = 原草帽像素，帧顶上已经长好 kSantaPad 的透明
+static void DrawSantaHat(unsigned char* d, int w, int h, const SantaFrame& fr,
                          const std::vector<unsigned char>& hat,
                          const std::vector<unsigned char>& warm,
                          const std::vector<unsigned char>& dark,
                          const std::vector<unsigned char>& straw) {
+    if (!fr.ok) return;
     const int N = w * h;
-    long nHat = 0;
-    for (int i = 0; i < N; ++i) if (hat[i]) ++nHat;
-    if (nHat < 200) return;
+    const double cx = fr.cx, cy = fr.cy, HatW = fr.hatW, HH = fr.hh;
 
-    // 帽子质心 + 主轴（PCA）
-    double cx = 0, cy = 0;
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x)
-            if (hat[(size_t)y * w + x]) { cx += x; cy += y; }
-    cx /= nHat; cy /= nHat;
-    double sxx = 0, syy = 0, sxy = 0;
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            if (!hat[(size_t)y * w + x]) continue;
-            double dx = x - cx, dy = y - cy;
-            sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
-        }
-    sxx /= nHat; syy /= nHat; sxy /= nHat;
-    double ang = 0.5 * std::atan2(2.0 * sxy, sxx - syy);
-    double mx = std::cos(ang), my = std::sin(ang);    // u：帽檐方向
-    double nx = -my, ny = mx;                          // v：垂直于帽檐
+    const double hw2 = HatW * kHatHW2;         // 毛边半宽
+    const double bandH = HatW * kHatBandH;     // 毛边厚度
+    const double baseHW = HatW * kHatBaseHW;   // 帽身底部半宽
+    const double rp = HatW * kHatPomR;         // 毛球半径
+    const double tipU = -HatW * kHatTipU * -1.0;  // = -0.22 * HatW
+    double coneH = HatW * kHatConeH;
 
-    // 朝向：v 要背离身体 → 用黑毛（脑袋）质心定符号
-    double bx = 0, by = 0; long nB = 0;
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            int i = y * w + x;
-            if (!dark[i]) continue;
-            bx += x; by += y; ++nB;
-        }
-    if (nB > 400) {
-        if ((bx / nB - cx) * nx + (by / nB - cy) * ny > 0) { nx = -nx; ny = -ny; }
-    }
-
-    double uMin = 1e9, uMax = -1e9, vMin = 1e9, vMax = -1e9;
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            if (!hat[(size_t)y * w + x]) continue;
-            double u = (x - cx) * mx + (y - cy) * my;
-            double v = (x - cx) * nx + (y - cy) * ny;
-            if (u < uMin) uMin = u;
-            if (u > uMax) uMax = u;
-            if (v < vMin) vMin = v;
-            if (v > vMax) vMax = v;
-        }
-    const double HatW = std::max(1.0, uMax - uMin);
-    const double HH = std::max(1.0, vMax - vMin);
-
-    double Wn = 0.70 * HatW;                     // 毛边宽度
-    double bandH = 0.17 * Wn;                    // 毛边厚度
-    double bandB = vMin + 0.13 * HH;             // 毛边下沿（留一点额头，别压到眼睛）
-    double bandC = bandB + bandH * 0.5;          // 毛边中轴
-    double rp = 0.13 * Wn;                       // 毛球半径
-    double coneH = 1.28 * Wn;                    // 帽身高度
-    double tipU = -0.42 * Wn;                    // 帽尖偏向一侧（往右歪，从正面看更俏）
+    // 毛边下沿：帽檐前沿（额头线），绝不能压到眼睛
+    double bandB = fr.vfc + HH * 0.03;
+    if (fr.hasEye) bandB = std::max(bandB, fr.vEye + HH * 0.035);
+    bandB = std::min(bandB, fr.vfc + HH * 0.34);
+    const double bandC = bandB + bandH * 0.5;
 
     // 帽尖不能顶出画布
-    double vTop = std::min((0.0 - cx) * nx + (0.0 - cy) * ny,
-                           (double)(w - 1 - cx) * nx + (0.0 - cy) * ny);
-    double room = bandC - vTop - rp * 1.7;
-    if (coneH > room) coneH = std::max(0.55 * Wn, room);
-    double tipV = bandC + coneH;
+    const double vTop = cy;                     // 画布最上一行的 v
+    double room = bandC - vTop - rp * 2.0;
+    if (coneH > room) coneH = std::max(0.30 * HatW, room);
+    const double tipV = bandC + coneH;
 
     std::vector<unsigned char> band((size_t)N, 0), cone((size_t)N, 0), pom((size_t)N, 0);
-    for (int y = 0; y < h; ++y)
+    for (int y = 0; y < h; ++y) {
+        const double V0 = cy - y;
         for (int x = 0; x < w; ++x) {
-            int i = y * w + x;
-            double u = (x - cx) * mx + (y - cy) * my;
-            double v = (x - cx) * nx + (y - cy) * ny;
-            // 白毛边：超椭圆横条（两头收圆）
-            double bu = u / std::max(1e-6, Wn * 0.52);
-            double bv = (v - bandC) / std::max(1e-6, bandH * 0.52);
-            if (std::pow(std::fabs(bu), 5.0) + std::pow(std::fabs(bv), 5.0) <= 1.0) band[i] = 1;
-            // 帽身：圆锥，帽尖往 tipU 弯
-            double t = (v - bandC) / std::max(1e-6, coneH);
+            const int i = y * w + x;
+            const double U = x - cx, V = V0;
+            // 白毛边：超椭圆横条，两头微微上翘贴着圆脑袋
+            const double arc = 0.05 * HatW * std::pow(std::min(1.4, std::fabs(U) / std::max(1e-6, hw2)), 2.0);
+            const double bC = bandC + arc;
+            const double bu = U / std::max(1e-6, hw2);
+            const double bv = (V - bC) / std::max(1e-6, bandH * 0.5);
+            if (std::pow(std::fabs(bu), 4.0) + std::pow(std::fabs(bv), 4.0) <= 1.0) band[i] = 1;
+            // 帽身：圆锥，帽尖往一侧弯
+            const double t = (V - bC) / std::max(1e-6, coneH);
             if (t >= 0.0 && t < 1.0) {
-                double tc = std::min(1.0, std::max(0.0, t));
-                double uc = tipU * std::pow(tc, 1.8);
-                double hw = 0.5 * Wn * std::sqrt(std::max(0.0, 1.0 - tc * tc));
-                if (std::fabs(u - uc) <= hw) cone[i] = 1;
+                const double uc = tipU * t * t;
+                const double hwv = baseHW * std::sqrt(std::max(0.0, 1.0 - t * t));
+                if (std::fabs(U - uc) <= hwv) cone[i] = 1;
             }
             // 帽尖的白毛球
-            double dx2 = u - tipU, dy2 = v - (tipV + rp * 0.30);
+            const double dx2 = U - tipU, dy2 = V - (tipV + rp * 0.15);
             if (dx2 * dx2 + dy2 * dy2 <= rp * rp) pom[i] = 1;
         }
+    }
 
     std::vector<unsigned char> newhat((size_t)N, 0);
     for (int i = 0; i < N; ++i) if (band[i] || cone[i] || pom[i]) newhat[i] = 1;
 
-    // 1) 擦掉旧草帽（含它旁边被压住的亮暖色/暗边），新帽子范围里不动
+    // 1) 擦掉旧草帽（含边上一圈被压住的暖色/暗边）
     std::vector<unsigned char> old3;
     DilateMask(hat, &old3, w, h, 3);
     for (int i = 0; i < N; ++i) {
@@ -681,98 +752,168 @@ static void DrawSantaHat(unsigned char* d, int w, int h,
         if (p[3] <= 30) continue;
         if (hat[i] || warm[i] || dark[i]) p[3] = 0;
     }
-    // 2) 毛边到脑袋之间的空隙补成猫黑（不然会漏出背景）
+    // 2) 从脑袋的黑毛往外长，把新帽子底下的空隙补成猫黑（不然会漏出背景）
     std::vector<unsigned char> painted = newhat;
-    for (int i = 0; i < N; ++i) {
-        if (d[(size_t)i * 4 + 3] != 0 || !old3[i]) continue;
-        double u = ((i % w) - cx) * mx + ((i / w) - cy) * my;
-        double v = ((i % w) - cx) * nx + ((i / w) - cy) * ny;
-        if (std::fabs(u) <= Wn * 0.50 && v <= bandB && v >= bandC - 1.45 * HH) {
+    {
+        std::vector<unsigned char> allowed((size_t)N, 0), grow((size_t)N, 0), nxt((size_t)N, 0);
+        for (int i = 0; i < N; ++i) {
+            if (old3[i] && !newhat[i]) allowed[i] = 1;
+            if (dark[i] && d[(size_t)i * 4 + 3] > 120) grow[i] = 1;
+        }
+        for (int pass = 0; pass < 12; ++pass) {
+            nxt = grow;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    int i = y * w + x;
+                    if (grow[i]) continue;
+                    bool nb = (x > 0 && grow[i - 1]) || (x + 1 < w && grow[i + 1]) ||
+                              (y > 0 && grow[i - w]) || (y + 1 < h && grow[i + w]);
+                    if (nb && (allowed[i] || (dark[i] && d[(size_t)i * 4 + 3] > 120))) nxt[i] = 1;
+                }
+            grow.swap(nxt);
+        }
+        for (int i = 0; i < N; ++i) {
+            if (!grow[i] || !allowed[i]) continue;
             unsigned char* p = d + (size_t)i * 4;
-            p[0] = 26; p[1] = 25; p[2] = 26; p[3] = 255;
+            if (p[3] != 0) continue;
+            p[0] = kSantaFur[0]; p[1] = kSantaFur[1]; p[2] = kSantaFur[2]; p[3] = 255;
             painted[i] = 1;
         }
     }
-    // 3) 草帽残渣（飘在帽子上方的黄渣）一律清透明
-    std::vector<unsigned char> old8;
-    DilateMask(hat, &old8, w, h, 8);
+    // 3) 草帽残渣（描边弧线、半透明抗锯齿边）一律清掉
+    std::vector<unsigned char> old7;
+    DilateMask(hat, &old7, w, h, 7);
     for (int i = 0; i < N; ++i) {
-        if (painted[i] || !old8[i]) continue;
+        if (painted[i] || !old7[i]) continue;
         unsigned char* p = d + (size_t)i * 4;
-        if (p[3] <= 30) continue;
-        if (straw[i] && !newhat[i]) p[3] = 0;
+        if (p[3] == 0) continue;
+        const int r = p[0], b = p[2];
+        if (straw[i] || warm[i] || dark[i]) { p[3] = 0; continue; }
+        if (p[3] < 250 && (r - b) > 8 && r > 50) p[3] = 0;
     }
-    // 4) 帽身：圣诞红，底暗顶亮
-    for (int i = 0; i < N; ++i) {
-        if (!cone[i]) continue;
-        double v = ((i / w) - cy) * nx + ((i % w) - cx) * ny;
-        double g = (v - (bandC + coneH * 0.06)) / std::max(1e-6, coneH * 0.68);
-        g = std::max(0.0, std::min(1.0, g));
-        unsigned char* p = d + (size_t)i * 4;
-        p[0] = (unsigned char)std::lround(163 + (208 - 163) * g);
-        p[1] = (unsigned char)std::lround(34 + (58 - 34) * g);
-        p[2] = (unsigned char)std::lround(34 + (52 - 34) * g);
-        p[3] = 255;
-    }
-    // 5) 白毛边 + 毛球：侧面略暗
-    for (int i = 0; i < N; ++i) {
-        if (!band[i] && !pom[i]) continue;
-        double v = ((i / w) - cy) * nx + ((i % w) - cx) * ny;
-        double dk = std::fabs(v - bandC) / std::max(1e-6, bandH * 0.52);
-        bool deep = band[i] && dk > 0.55;
-        unsigned char* p = d + (size_t)i * 4;
-        p[0] = deep ? 205 : 249;
-        p[1] = deep ? 201 : 246;
-        p[2] = deep ? 193 : 240;
-        p[3] = 255;
-    }
-    // 6) 描边：外轮廓一圈深棕（只在挨着透明的地方）
-    for (int y = 0; y < h; ++y)
+    // 4) 帽身：圣诞红，底下暗、顶上亮，右侧一点点暗面
+    for (int y = 0; y < h; ++y) {
+        const double V = cy - y;
         for (int x = 0; x < w; ++x) {
-            int i = y * w + x;
-            if (!painted[i]) continue;
-            bool edge = (x == 0 || d[(size_t)(i - 1) * 4 + 3] == 0) ||
-                        (x + 1 >= w || d[(size_t)(i + 1) * 4 + 3] == 0) ||
-                        (y == 0 || d[(size_t)(i - w) * 4 + 3] == 0) ||
-                        (y + 1 >= h || d[(size_t)(i + w) * 4 + 3] == 0);
-            if (!edge) continue;
+            const int i = y * w + x;
+            if (!cone[i]) continue;
+            const double t = (V - bandC) / std::max(1e-6, coneH);
+            const double uc = tipU * t * t;
+            double g = (V - (bandC + coneH * 0.05)) / std::max(1e-6, coneH * 0.62);
+            g = std::max(0.0, std::min(1.0, g));
+            const double shade = std::max(0.0, std::min(1.0, ((x - cx) - uc) / std::max(1e-6, 0.55 * HatW)));
             unsigned char* p = d + (size_t)i * 4;
-            p[0] = 62; p[1] = 44; p[2] = 36; p[3] = 255;
+            for (int c = 0; c < 3; ++c) {
+                double v = kSantaRedD[c] + (kSantaRedL[c] - kSantaRedD[c]) * g;
+                v *= (1.0 - 0.12 * shade);
+                p[c] = (unsigned char)std::lround(v);
+            }
+            p[3] = 255;
         }
+    }
+    // 5) 白毛边 + 毛球：下沿压暗、上沿提亮（做出绒面）
+    for (int y = 0; y < h; ++y) {
+        const double V = cy - y;
+        for (int x = 0; x < w; ++x) {
+            const int i = y * w + x;
+            if (!band[i] && !pom[i]) continue;
+            unsigned char* p = d + (size_t)i * 4;
+            const unsigned char* col = kSantaWhite;
+            if (band[i]) {
+                const double arc = 0.05 * HatW * std::pow(std::min(1.4, std::fabs(x - cx) / std::max(1e-6, hw2)), 2.0);
+                const double rel = V - (bandC + arc);
+                if (rel < -bandH * 0.22) col = kSantaWhiteD;
+                else if (rel > bandH * 0.26) col = kSantaWhiteL;
+            } else if ((x - cx) - tipU < -0.15 * rp && V < tipV) {
+                col = kSantaWhiteD;
+            }
+            p[0] = col[0]; p[1] = col[1]; p[2] = col[2]; p[3] = 255;
+        }
+    }
+    // 6) 描边：外轮廓挨着透明的地方描一圈深棕
+    {
+        std::vector<unsigned char> solid((size_t)N, 0);
+        for (int i = 0; i < N; ++i) if (d[(size_t)i * 4 + 3] > 120) solid[i] = 1;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                int i = y * w + x;
+                if (!painted[i] || !solid[i]) continue;
+                bool edge = (x == 0 || !solid[i - 1]) || (x + 1 >= w || !solid[i + 1]) ||
+                            (y == 0 || !solid[i - w]) || (y + 1 >= h || !solid[i + w]);
+                if (!edge) continue;
+                unsigned char* p = d + (size_t)i * 4;
+                p[0] = kSantaOutline[0]; p[1] = kSantaOutline[1]; p[2] = kSantaOutline[2]; p[3] = 255;
+            }
+    }
 }
 
 // 圣诞套装：毛衣换红 + 草帽整个换成真·圣诞帽
 static void ApplySantaRGBA(unsigned char* d, int w, int h) {
     const int N = w * h;
     std::vector<unsigned char> hat((size_t)N, 0), warm((size_t)N, 0), dark((size_t)N, 0);
-    std::vector<unsigned char> straw((size_t)N, 0), green((size_t)N, 0);
+    std::vector<unsigned char> straw((size_t)N, 0), green((size_t)N, 0), white((size_t)N, 0);
     for (int i = 0; i < N; ++i) {
         const unsigned char* p = d + (size_t)i * 4;
-        int r = p[0], g = p[1], b = p[2], a = p[3];
+        const int r = p[0], g = p[1], b = p[2], a = p[3];
         if (a <= 60) continue;
-        if (r > 140 && g > 85 && g < 235 && b < 175 && r - b > 45 && (r - g) > 18 && (r - g) < 130) hat[i] = 1;
+        if (r > 140 && g > 85 && g < 235 && b < 175 && r - b > 45 && (r - g) > 18 && (r - g) < 130 && b < g - 8) hat[i] = 1;
         if (r > 80 && (r - b) > 18 && g < r + 30) warm[i] = 1;
         if (a > 150 && (0.299 * r + 0.587 * g + 0.114 * b) < 70) dark[i] = 1;
         if (r > 110 && (r - b) > 28 && (r - g) > 10 && (r - g) < 150) straw[i] = 1;
-        if (g > 60 && g - r > 12 && g - b > 8) green[i] = 1;
+        if (a > 120 && g > 60 && (g - r) > 12 && (g - b) > 8) green[i] = 1;
+        if (a > 150 && r > 170 && g > 170 && b > 170) white[i] = 1;
     }
-    // 毛衣（含耳朵内侧那点绿）→ 圣诞红，窄色阶：只压一点针织纹理，别放成迷彩
+    const SantaFrame fr = MakeSantaFrame(hat, dark, white, w, h);
+    // 分开"毛衣绿"和"耳内那点绿"：耳朵一定在帽檐线之上（v 更大）。
+    // 以前按"最大的两块绿"挑毛衣，猫抱着大花把毛衣挡住时，最大的绿反而成了耳朵 → 耳朵被染成红三角。
     {
-        double lo = 0, hi = 255;
-        LumRange(d, green, w, h, &lo, &hi);
-        for (int i = 0; i < N; ++i) {
-            if (!green[i]) continue;
-            const unsigned char* p = d + (size_t)i * 4;
-            double L = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
-            double t = (L - lo) / std::max(1e-3, hi - lo);
-            t = std::max(0.0, std::min(1.0, t));
-            unsigned char* q = d + (size_t)i * 4;
-            q[0] = (unsigned char)std::lround(192 + (230 - 192) * t);
-            q[1] = (unsigned char)std::lround(52 + (96 - 52) * t);
-            q[2] = (unsigned char)std::lround(48 + (82 - 48) * t);
+        std::vector<std::vector<int> > gs;
+        FindBlobs(green, w, h, 1, &gs);
+        for (size_t k = 0; k < gs.size(); ++k) {
+            double sv = 0;
+            for (size_t q = 0; q < gs[k].size(); ++q) sv += fr.cy - (double)(gs[k][q] / w);
+            sv /= (double)gs[k].size();
+            if (fr.ok && sv > fr.vfc + fr.hh * 0.02) {            // 帽檐线以上 = 耳内
+                for (size_t q = 0; q < gs[k].size(); ++q) {
+                    unsigned char* p = d + (size_t)gs[k][q] * 4;
+                    p[0] = kSantaFur[0]; p[1] = kSantaFur[1]; p[2] = kSantaFur[2]; p[3] = 255;
+                    green[gs[k][q]] = 0;
+                }
+            }
         }
     }
-    DrawSantaHat(d, w, h, hat, warm, dark, straw);
+    // 毛衣（所有留在身上的绿）→ 圣诞红，窄色阶，别放成迷彩
+    {
+        std::vector<unsigned char> body = green;
+        long n = 0;
+        for (int i = 0; i < N; ++i) if (body[i]) ++n;
+        if (n > 200) {
+            long hist[256] = { 0 };
+            for (int i = 0; i < N; ++i) {
+                if (!body[i]) continue;
+                const unsigned char* p = d + (size_t)i * 4;
+                int L = (int)(0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2] + 0.5);
+                if (L < 0) L = 0;
+                if (L > 255) L = 255;
+                hist[L]++;
+            }
+            long a = 0;
+            int lo = 0, hi = 255;
+            for (int v = 0; v < 256; ++v) { a += hist[v]; if (a >= n * 3 / 100) { lo = v; break; } }
+            a = 0;
+            for (int v = 0; v < 256; ++v) { a += hist[v]; if (a >= n * 97 / 100) { hi = v; break; } }
+            for (int i = 0; i < N; ++i) {
+                if (!body[i]) continue;
+                unsigned char* p = d + (size_t)i * 4;
+                double L = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                double t = (L - lo) / std::max(1e-3, (double)(hi - lo));
+                t = std::max(0.0, std::min(1.0, t));
+                for (int c = 0; c < 3; ++c)
+                    p[c] = (unsigned char)std::lround(kSantaSwD[c] + (kSantaSwL[c] - kSantaSwD[c]) * t);
+            }
+        }
+    }
+    DrawSantaHat(d, w, h, fr, hat, warm, dark, straw);
 }
 
 // ---------------------------------------------------------------------------
@@ -2992,6 +3133,38 @@ static void ComputePosition(int* outX, int* outY, int* outW, int* outH) {
     *outX = x; *outY = y; *outW = b.w; *outH = b.h;
 }
 // 光标是否落在角色不透明区域
+// 猫的"视觉外框"：ComputePosition 给的是整帧画布。圣诞套装那版顶上还多出 kSantaPad 的透明，
+// 直接拿画布框去算蝴蝶圈/抚摸框，框会整体往上飘一大截——光标停在猫头顶上方一大段也算"在逗它"，
+// 猫就一直压低身子干盯（用户看到的"鼠标放猫正上方，猫卡着不动"）。这里按不透明像素收紧。
+static void CatVisualBox(int* ox, int* oy, int* ow, int* oh) {
+    int sx, sy, sw, sh;
+    ComputePosition(&sx, &sy, &sw, &sh);
+    *ox = sx; *oy = sy; *ow = sw; *oh = sh;
+    Bitmap& b = CurrentBitmap();
+    if (b.w != sw || b.h != sh || b.px.empty()) return;
+    static ULONGLONG tBox = 0;
+    static int vx0 = 0, vy0 = 0, vx1 = -1, vy1 = -1, vw = 0, vh = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - tBox > 100 || vw != b.w || vh != b.h || vx1 < 0) {   // 100ms 刷一次就够，别每帧扫全图
+        tBox = now; vw = b.w; vh = b.h;
+        int x0 = b.w, x1 = -1, y0 = b.h, y1 = -1;
+        for (int y = 0; y < b.h; ++y) {
+            const unsigned char* row = &b.px[(size_t)y * b.w * 4];
+            for (int x = 0; x < b.w; ++x) {
+                if (row[x * 4 + 3] < 24) continue;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+        if (x1 < 0) { vx0 = 0; vy0 = 0; vx1 = b.w - 1; vy1 = b.h - 1; }
+        else { vx0 = x0; vy0 = y0; vx1 = x1; vy1 = y1; }
+    }
+    *ox = sx + vx0; *oy = sy + vy0;
+    *ow = vx1 - vx0 + 1; *oh = vy1 - vy0 + 1;
+}
+
 static bool CursorOnCat(int cx, int cy) {
     int sx, sy, sw, sh;
     ComputePosition(&sx, &sy, &sw, &sh);
@@ -3005,7 +3178,7 @@ static bool CursorOnCat(int cx, int cy) {
 // 光标是否落在角色外接框里（带外扩）：摸猫动画会变形，用轮廓判定会来回抖
 static bool CursorInCatBox(int cx, int cy, int pad) {
     int sx, sy, sw, sh;
-    ComputePosition(&sx, &sy, &sw, &sh);
+    CatVisualBox(&sx, &sy, &sw, &sh);
     return cx >= sx - pad && cx <= sx + sw + pad && cy >= sy - pad && cy <= sy + sh + pad;
 }
 
@@ -3307,7 +3480,7 @@ static void UpdateButterflies(double dt) {
 // 返回归一化坐标（|n|<=1 在圈内），顺便把猫身体中心带出去，用来判断在左边还是右边
 static bool InBflyZone(int cx, int cy, bool widen, double* nx, double* ny, double* catCx, double* catCy) {
     int sx, sy, sw, sh;
-    ComputePosition(&sx, &sy, &sw, &sh);
+    CatVisualBox(&sx, &sy, &sw, &sh);     // 用不透明外框：圣诞套装顶上那截透明不算猫
     if (sw <= 0 || sh <= 0) return false;
     double dp = g_dpi / 96.0;
     // 椭圆圈：横向按猫宽、纵向按猫高分开算 —— 猫是趴着的，横向够得着的地方比纵向多得多，
