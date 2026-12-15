@@ -3023,20 +3023,28 @@ static void DrawGarland(int W, int H, int dpi, int bottomInset) {
     };
     auto addLight = [&](int x, int y, double k, const int* c) {
         if (x < 0 || x >= W || y < 0 || y >= H) return;
+        if (k <= 0.0) return;
         unsigned char* d = dst + ((size_t)y * W + x) * 4;
         if (d[3] > 200) {
-            // 已经是不透明的草/花叶：预乘缓冲直接加上 c*k 就是"光叠加"，底下会被照亮一档
-            d[0] = (unsigned char)std::min(255, (int)d[0] + (int)(c[2] * k));
-            d[1] = (unsigned char)std::min(255, (int)d[1] + (int)(c[1] * k));
-            d[2] = (unsigned char)std::min(255, (int)d[2] + (int)(c[0] * k));
+            // 已经是不透明的草/花叶：用 screen 混合（d + (255-d)*t），叠加多少层都不会顶到纯白。
+            // 早前是直接 d += c*k，灯泡一放大、光晕互相重叠，整片草地被加到 255 —— 实机是一条白带。
+            for (int i = 0; i < 3; ++i) {
+                double t = k * (double)c[2 - i] / 255.0;
+                double v = (double)d[i] + (255.0 - (double)d[i]) * t;
+                d[i] = (unsigned char)std::min(255.0, v);
+            }
         } else {
-            // 透明区（桌面透出来的地方）：把 alpha 抬起来，颜色按预乘写进去，
-            // 这样是一圈"半透的彩色光"，不会糊成一块灰圆
-            int na = (int)d[3] + (int)(255.0 * k * 1.5);
-            if (na > 170) na = 170;
-            d[0] = (unsigned char)std::min(255, (int)d[0] + (int)(c[2] * (double)na / 255.0));
-            d[1] = (unsigned char)std::min(255, (int)d[1] + (int)(c[1] * (double)na / 255.0));
-            d[2] = (unsigned char)std::min(255, (int)d[2] + (int)(c[0] * (double)na / 255.0));
+            // 透明区（桌面透出来的地方）：alpha 也走 screen，颜色朝 c*alpha 收敛，
+            // 并且严格满足预乘约束 color <= alpha —— 否则多个光晕叠起来会被解码成一团白。
+            int na = (int)((double)d[3] + (255.0 - (double)d[3]) * (k * 0.8));
+            if (na > 150) na = 150;
+            for (int i = 0; i < 3; ++i) {
+                double tgt = (double)c[2 - i] * (double)na / 255.0;
+                double v = (double)d[i] + (tgt - (double)d[i]) * (k * 0.9);
+                if (v > (double)na) v = (double)na;
+                if (v < 0.0) v = 0.0;
+                d[i] = (unsigned char)v;
+            }
             d[3] = (unsigned char)na;
         }
     };
@@ -3045,8 +3053,9 @@ static void DrawGarland(int W, int H, int dpi, int bottomInset) {
     for (int x = xa; x <= xb; ++x) {
         double fx = (double)(x - xa) / (double)(xb - xa);
         int y = (int)std::lround(wireY(fx));
-        put(x, y, 60, 76, 54);
-        put(x, y + 1, 44, 58, 40);          // 电线固定 2px：灯泡变大了，1px 的线看着像头发丝
+        put(x, y, 62, 78, 56);
+        put(x, y + 1, 50, 64, 46);
+        put(x, y + 2, 40, 52, 36);          // 电线 3px：灯泡 16px 了，1px 的线看着像头发丝
     }
 
     // 2) 灯泡：沿线均匀排
@@ -3054,45 +3063,53 @@ static void DrawGarland(int W, int H, int dpi, int bottomInset) {
         { 240, 62, 52 }, { 255, 190, 70 }, { 82, 206, 118 },
         { 96, 150, 250 }, { 246, 116, 176 }
     };
-    const double gap = std::max(26.0, 44.0 * dp);
-    const double r = std::max(3.4, 5.0 * dp);          // 灯泡半径：太小的灯泡在草地上就是几个点，看不清
+    const double gap = std::max(56.0, 68.0 * dp);
+    const double r = std::max(6.2, 8.2 * dp);          // 灯泡半径：太小的灯泡在草地上就是几个点，看不清
     int idx = 0;
     for (double px = (double)xa + gap * 0.5; px <= (double)xb; px += gap, ++idx) {
         double fx = (px - xa) / (double)(xb - xa);
         double wy = wireY(fx);
         const int* c = kBulb[idx % 5];
-        double tw = 0.76 + 0.24 * std::sin(g_swayT * 2.3 + idx * 1.7);   // 各自呼吸，别同步闪
+        double tw = 0.88 + 0.12 * std::sin(g_swayT * 2.3 + idx * 1.7);   // 各自呼吸，别同步闪；底线抬高，暗下来也是"亮着的"
         int bx = (int)std::lround(px);
         int by = (int)std::lround(wy + 1.4 * dp + r);
         // 灯座（挂在电线上的一小截）
-        int capN = std::max(2, (int)std::lround(1.6 * dp));
+        int capN = std::max(3, (int)std::lround(2.4 * dp));
         for (int k = 0; k < capN; ++k)
-            put(bx, (int)std::lround(wy) + 1 + k, 74, 70, 64);
+            put(bx, (int)std::lround(wy) + 1 + k, 78, 74, 68);
         // 光晕：外圈很淡、里圈稍浓，叠成一个软光团
-        int gr = (int)std::lround(r * 3.2);
+        int gr = (int)std::lround(r * 2.6);
         for (int dy = -gr; dy <= gr; ++dy)
             for (int dx = -gr; dx <= gr; ++dx) {
                 double dd = std::sqrt((double)dx * dx + (double)dy * dy);
                 if (dd > gr) continue;
                 double q = 1.0 - dd / (double)gr;
-                addLight(bx + dx, by + dy, q * q * 0.52 * tw, c);
+                addLight(bx + dx, by + dy, q * q * 0.58 * tw, c);
             }
-        // 灯泡本体：外圈压暗一圈当描边，中间满色，左上一点高光
+        // 灯泡本体：同心圆按"玻璃灯泡"来画——外圈深色描边、中间饱和色、中心一小团近乎白的灯丝光
         int br = (int)std::lround(r);
         for (int dy = -br; dy <= br; ++dy)
             for (int dx = -br; dx <= br; ++dx) {
                 double dd = std::sqrt((double)dx * dx + (double)dy * dy);
                 if (dd > (double)br + 0.35) continue;
-                double k = tw * (dd > (double)br - 1.15 ? 0.62 : 1.0);
-                int R = (int)(c[0] * k + 34 * (1.0 - k));
-                int G = (int)(c[1] * k + 34 * (1.0 - k));
-                int B = (int)(c[2] * k + 34 * (1.0 - k));
-                if (dx == -1 && dy == -1) { R = std::min(255, R + 60); G = std::min(255, G + 60); B = std::min(255, B + 60); }
-                if (dd <= (double)br * 0.55) {                       // 芯子透一点白，才有"亮着"的感觉
-                    double e = 0.26 * tw * (1.0 - dd / (br * 0.55));
-                    R = (int)(R + (255 - R) * e); G = (int)(G + (255 - G) * e); B = (int)(B + (255 - B) * e);
+                double edge = dd / (double)br;
+                int R, G, B;
+                if (edge > 0.82) {                                   // 描边：压暗一档，球才有体积
+                    double k = 0.52 * tw;
+                    R = (int)(c[0] * k + 28 * (1.0 - k));
+                    G = (int)(c[1] * k + 22 * (1.0 - k));
+                    B = (int)(c[2] * k + 20 * (1.0 - k));
+                } else if (edge > 0.5) {                             // 球身：饱和色
+                    double k = tw;
+                    R = (int)(c[0] * k); G = (int)(c[1] * k); B = (int)(c[2] * k);
+                } else {                                             // 芯：白热
+                    double e = 0.62 * tw * (1.0 - edge / 0.5);
+                    R = (int)(c[0] * tw + (255 - c[0] * tw) * e);
+                    G = (int)(c[1] * tw + (255 - c[1] * tw) * e);
+                    B = (int)(c[2] * tw + (255 - c[2] * tw) * e);
                 }
-                if (dx == -br + 1 && dy == -br + 1) { R = 255; G = 255; B = 255; }   // 一点高光，灯泡才"亮"
+                // 左上一点镜面高光
+                if (dx >= -2 && dx <= -1 && dy >= -2 && dy <= -1) { R = 255; G = 255; B = 255; }
                 put(bx + dx, by + dy, R, G, B);
             }
     }
