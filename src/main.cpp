@@ -302,7 +302,7 @@ static bool  g_trayAdded = false;
 static const UINT WM_TRAYICON = WM_APP + 1;
 
 static void UpdSimulateReady();   // 调试用（Ctrl+Alt+7），定义在文件后面的"自动更新"一节
-static const char* kAppVer = "1.2.1";   // 当前版本：自动更新拿它跟 Release tag 比
+static const char* kAppVer = "1.2.2";   // 当前版本：自动更新拿它跟 Release tag 比
 static void Utf8ToW(const std::string& s, WCHAR* out, int n);   // 同上，定义在后面
 static void TickCleanupOldBuild(ULONGLONG now);                 // 同上（更新后删旧文件的延迟清理）
 
@@ -338,10 +338,12 @@ static const double kBloomCenterK = 0.85;
 struct PlantSprite { Bitmap raw; Bitmap s; Bitmap w; };
 static std::vector<PlantSprite> g_plantArt;   // 24 张：8 种 × 3 阶段
 
-// 8 种花：0 薄荷 / 1 雏菊 / 2 多肉（原有）+ 3 玫瑰 / 4 满天星 / 5 向日葵 / 6 郁金香 / 7 绣球 / 8 圣诞树
-static const int   kFlowerCount = 9;
+// 12 种花：0 薄荷 / 1 雏菊 / 2 多肉（原有）+ 3 玫瑰 / 4 满天星 / 5 向日葵 / 6 郁金香 / 7 绣球 /
+// 8 圣诞树 / 9 一品红 / 10 冬青果 / 11 檞寄生（后三种是圣诞季的）
+static const int   kFlowerCount = 12;
 static const WCHAR* kFlowerName[kFlowerCount] = {
-    L"薄荷", L"雏菊", L"多肉", L"玫瑰", L"满天星", L"向日葵", L"郁金香", L"绣球", L"圣诞树"
+    L"薄荷", L"雏菊", L"多肉", L"玫瑰", L"满天星", L"向日葵", L"郁金香", L"绣球",
+    L"圣诞树", L"一品红", L"冬青果", L"檞寄生"
 };
 // 用户在"右键某朵花"里手选过的物种，按槽位记住（第 i 朵 → 物种），-1 = 没指定、走默认
 static int g_pickSlots[12] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
@@ -464,13 +466,17 @@ typedef DpiCtx(WINAPI* PFN_SetProcessDpiAwarenessContext)(DpiCtx);
 typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
 
 // ---------------------------------------------------------------------------
-// 圣诞套装：把草帽重新上色成"红帽 + 白毛边"，毛衣重新上色成"圣诞红 + 白毛领"
+// 圣诞套装：只换衣服。草帽保持原样（不再生成圣诞帽），毛衣重新上色成"圣诞红 + 白毛领"
 // 做法是逐像素改色，不换素材：128 帧（含甩飞、爬墙、倒栽）全部一致，不会有贴图错位/毛边。
 // 颜色按"亮度档位"重映射，原来的褶子、缝线、阴影都还在，看着还是手画的那只猫。
 // ---------------------------------------------------------------------------
 static bool g_santa = false;              // 设置面板里的"圣诞套装"开关（存档 [look] santa）
-static bool g_santaCtx = false;           // 正在解猫的素材（只有这时候才换成圣诞装扮）
-static const int kSantaPad = 200;         // 圣诞帽比草帽高：帧顶上补这么多透明像素
+static bool g_gameMode = false;           // 游戏模式：全屏游戏/视频时自动躲起来（存档 [opt] game）
+static bool g_autoStart = false;          // 开机自启：HKCU\...\Run 里挂自己（存档 [opt] auto）
+static bool g_autoStartApplied = false;   // 这次启动有没有同步过注册表（首次只对齐一次）
+static bool g_santaCtx = false;           // 正在解猫的素材（只有这时候才换衣服）
+static bool g_santaNoScarf = false;       // 正在解"趴着睡"这类横躺的动作：这一套不画围巾（围巾会跑到背上）
+static const int kSantaPad = 0;           // 不再画圣诞帽，帧顶不用补透明（留着常量，位置计算都走它）
 
 struct ColorStop { double t; int r, g, b; };
 // 圣诞红：从暗褶到高光
@@ -592,6 +598,11 @@ static const unsigned char kSantaWhiteD[3] = { 206, 201, 192 };
 static const unsigned char kSantaWhiteL[3] = { 255, 255, 252 };
 static const unsigned char kSantaFur[3] = { 26, 25, 26 };
 static const unsigned char kSantaSwL[3] = { 230, 96, 82 };
+// 围巾（圣诞套装的一部分）：奶白 + 圣诞红条纹
+static const unsigned char kScarfCream[3] = { 247, 244, 236 };
+static const unsigned char kScarfCreamD[3] = { 222, 214, 200 };
+static const unsigned char kScarfRed[3] = { 206, 52, 44 };
+static const unsigned char kScarfRedD[3] = { 160, 32, 28 };
 static const unsigned char kSantaSwD[3] = { 192, 52, 48 };
 
 // 连通块（4 邻域），按面积从大到小
@@ -1157,7 +1168,84 @@ static void ApplySantaRGBA(unsigned char* d, int w, int h) {
             }
         }
     }
-    DrawSantaHat(d, w, h, fr, hat, warm, dark, straw);
+    // 围巾：奶白针织的一圈围在"领口"（毛衣上沿），上下各压一条红织边；
+    // 再从中间垂下一条奶白+红边的巾尾，才有"围巾"的样子（单圈条纹在这个尺寸上会糊成一串珠子）。
+    // 全部只画在毛衣像素上 → 任何姿势都不会溢出猫体；领口行取左右 5 列中位数，不会跟着毛衣起伏画成锯齿。
+    {
+        long n = 0;
+        int bx0 = w, bx1 = -1, by0 = h, by1 = -1;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if (green[(size_t)y * w + x]) {
+                    ++n;
+                    if (x < bx0) bx0 = x;
+                    if (x > bx1) bx1 = x;
+                    if (y < by0) by0 = y;
+                    if (y > by1) by1 = y;
+                }
+        if (n > 300 && bx1 - bx0 > 4 && by1 - by0 > 4 && !g_santaNoScarf) {
+            const int bh = by1 - by0 + 1;
+            int th = (int)std::lround(bh * 0.085);          // 围巾厚度：约体高 8.5%
+            th = std::max(4, std::min(12, th));
+            std::vector<int> top((size_t)w, -1);
+            for (int x = bx0; x <= bx1; ++x)
+                for (int y = by0; y <= by1; ++y)
+                    if (green[(size_t)y * w + x]) { top[x] = y; break; }
+            auto bandTop = [&](int x) {
+                int buf[5], m = 0;
+                for (int k = std::max(bx0, x - 2); k <= std::min(bx1, x + 2); ++k)
+                    if (top[k] >= 0) buf[m++] = top[k];
+                if (!m) return -1;
+                std::sort(buf, buf + m);
+                return buf[m / 2];
+            };
+            // 1) 领口那一圈
+            for (int x = bx0; x <= bx1; ++x) {
+                const int t = bandTop(x);
+                if (t < 0) continue;
+                for (int y = t; y < t + th && y <= by1; ++y) {
+                    if (!green[(size_t)y * w + x]) continue;
+                    unsigned char* p = d + ((size_t)y * w + x) * 4;
+                    const bool edge = (y == t || y == t + th - 1);
+                    const unsigned char* c = edge ? kScarfRedD : kScarfCream;
+                    p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+                }
+            }
+            // 2) 巾尾：从领口中间偏一侧垂下来，宽度约 1.9 倍围巾厚，末端两行收口
+            {
+                const int xc = (bx0 + bx1) / 2 + (int)std::lround((bx1 - bx0) * 0.10);
+                const int half = std::max(2, (int)std::lround(th * 0.95));
+                const int t0 = bandTop(std::max(bx0, std::min(bx1, xc)));
+                if (t0 > 0) {
+                    const int tl = std::max(6, (int)std::lround(th * 2.4));
+                    for (int k = 0; k < tl; ++k) {
+                        const int y = t0 + th - 1 + k;
+                        if (y > by1) break;
+                        for (int x = xc - half; x <= xc + half; ++x) {
+                            if (x < 0 || x >= w || !green[(size_t)y * w + x]) continue;
+                            unsigned char* p = d + ((size_t)y * w + x) * 4;
+                            const bool edge = (x == xc - half || x == xc + half || k >= tl - 2);
+                            const unsigned char* c = edge ? kScarfRedD : kScarfCream;
+                            p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+                        }
+                    }
+                    // 3) 结：巾尾根部一小块红，压住两边
+                    for (int k = 0; k < std::max(2, th / 2); ++k) {
+                        const int y = t0 + th - 1 + k;
+                        if (y > by1) break;
+                        for (int x = xc - half - 1; x <= xc + half + 1; ++x) {
+                            if (x < 0 || x >= w || !green[(size_t)y * w + x]) continue;
+                            unsigned char* p = d + ((size_t)y * w + x) * 4;
+                            const unsigned char* c = (k == 0) ? kScarfRedD : kScarfRed;
+                            p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 圣诞套装只换衣服：草帽原样保留，不再生成圣诞帽。
+    (void)hat; (void)warm; (void)dark; (void)straw;
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,6 +1364,7 @@ static void LoadActions() {
         Action& a = g_actions[i];
         a.def = kDefs[i];
         a.raw.clear();
+        g_santaNoScarf = (i == A_SLEEP);       // 趴睡是横躺的，围巾会落到背上，这一套不围
         for (int f = 0; f < a.def.frames; ++f) {
             Bitmap b = DecodeResource(a.def.baseId + f + 1);
             if (b.w == 0) {
@@ -1507,6 +1596,30 @@ static void ConfigPath(WCHAR* out, int n) {
     lstrcatW(out, L"\\窗口园丁\\config.ini");
 }
 
+// 开机自启：只动 HKCU\Software\Microsoft\Windows\CurrentVersion\Run，不需要管理员权限
+static void ApplyAutoStart() {
+    HKEY k = nullptr;
+    const WCHAR* kRun = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRun, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr)
+        != ERROR_SUCCESS) {
+        Log("autostart: open reg fail %lu", GetLastError());
+        return;
+    }
+    if (g_autoStart) {
+        WCHAR exe[MAX_PATH] = { 0 };
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        WCHAR val[MAX_PATH + 8];
+        _snwprintf(val, MAX_PATH + 8, L"\"%s\"", exe);      // 路径带空格也起得来
+        LSTATUS st = RegSetValueExW(k, L"窗口园丁", 0, REG_SZ, (const BYTE*)val,
+                                    (DWORD)((lstrlenW(val) + 1) * sizeof(WCHAR)));
+        Log("autostart on -> %ld", st);
+    } else {
+        LSTATUS st = RegDeleteValueW(k, L"窗口园丁");
+        Log("autostart off -> %ld", st);
+    }
+    RegCloseKey(k);
+}
+
 // 只读「圣诞套装」这一项：必须在 LoadActions() 之前调用，改色是在解码那一步做的
 static void PeekSantaFlag() {
     WCHAR path[MAX_PATH]; ConfigPath(path, MAX_PATH);
@@ -1567,8 +1680,11 @@ static void LoadConfig() {
     int plant = (int)GetPrivateProfileIntW(L"size", L"plant", 1000, path);
     if (plant >= 0 && plant <= 2) plant = 1000;             // 老档位 0/1/2
     g_plantMul = std::max(kPlantMin, std::min(kPlantMax, plant / 1000.0));
-    // 圣诞套装：0 默认造型 / 1 圣诞帽 + 圣诞衣
+    // 圣诞套装：0 默认造型 / 1 圣诞红衣 + 围巾
     g_santa = GetPrivateProfileIntW(L"look", L"santa", 0, path) != 0;
+    // 两个新开关：默认都关
+    g_gameMode  = GetPrivateProfileIntW(L"opt", L"game", 0, path) != 0;
+    g_autoStart = GetPrivateProfileIntW(L"opt", L"auto", 0, path) != 0;
     // 每朵花手选的物种：12 个槽位、空格分隔，-1 表示没指定（走默认搭配）
     WCHAR slots[160] = { 0 };
     GetPrivateProfileStringW(L"flowers", L"slots", L"", slots, 160, path);
@@ -1611,6 +1727,8 @@ static void SaveConfig() {
     _snwprintf(v, 16, L"%d", (int)std::lround(g_plantMul * 1000.0));
     WritePrivateProfileStringW(L"size", L"plant", v, path);
     WritePrivateProfileStringW(L"look", L"santa", g_santa ? L"1" : L"0", path);
+    WritePrivateProfileStringW(L"opt", L"game", g_gameMode ? L"1" : L"0", path);
+    WritePrivateProfileStringW(L"opt", L"auto", g_autoStart ? L"1" : L"0", path);
     // 每朵花手选的物种
     WCHAR slots[160] = { 0 };
     for (int i = 0; i < 12; ++i) {
@@ -2876,6 +2994,106 @@ static void BlitPlantSway(const Bitmap& b, int dx, int dy, int W, int H, double 
     }
 }
 
+// 窗口顶沿的彩灯串：一条浅下垂的电线横过整条花园，灯泡红的金的绿的蓝的轮着来，
+// 灯泡周围加一圈"加法光"（直接往预乘缓冲上加光，草地和花叶上就会透出一团暖光）。
+static void DrawGarland(int W, int H, int dpi, int bottomInset) {
+    if (!g_santa) return;
+    if (W < 80 || H < 40) return;
+    double dp = dpi / 96.0;
+    unsigned char* dst = (unsigned char*)g_gBits;
+    const int xa = std::max(2, g_leftPad - (int)std::lround(6 * dp));
+    const int xb = std::min(W - 3, g_leftPad + g_bandW + (int)std::lround(6 * dp));
+    if (xb - xa < 60) return;
+    const double baseY = (double)(H - bottomInset) - 30.0 * dp;    // 电线基准高度（草地上方）
+    const double sag = 9.0 * dp;                                   // 每段下垂
+    const double segLen = std::max(70.0, 150.0 * dp);
+    const int nSeg = std::max(1, (int)std::lround((xb - xa) / segLen));
+
+    auto wireY = [&](double fx) {          // fx: 0..1 横跨全宽
+        double s = fx * nSeg;
+        int i = (int)std::floor(s);
+        if (i >= nSeg) i = nSeg - 1;
+        double t = s - (double)i;
+        return baseY + sag * std::sin(t * 3.14159265358979);
+    };
+    auto put = [&](int x, int y, int R, int G, int B) {
+        if (x < 0 || x >= W || y < 0 || y >= H) return;
+        unsigned char* d = dst + ((size_t)y * W + x) * 4;
+        d[0] = (unsigned char)B; d[1] = (unsigned char)G; d[2] = (unsigned char)R; d[3] = 255;
+    };
+    auto addLight = [&](int x, int y, double k, const int* c) {
+        if (x < 0 || x >= W || y < 0 || y >= H) return;
+        unsigned char* d = dst + ((size_t)y * W + x) * 4;
+        if (d[3] > 200) {
+            // 已经是不透明的草/花叶：预乘缓冲直接加上 c*k 就是"光叠加"，底下会被照亮一档
+            d[0] = (unsigned char)std::min(255, (int)d[0] + (int)(c[2] * k));
+            d[1] = (unsigned char)std::min(255, (int)d[1] + (int)(c[1] * k));
+            d[2] = (unsigned char)std::min(255, (int)d[2] + (int)(c[0] * k));
+        } else {
+            // 透明区（桌面透出来的地方）：把 alpha 抬起来，颜色按预乘写进去，
+            // 这样是一圈"半透的彩色光"，不会糊成一块灰圆
+            int na = (int)d[3] + (int)(255.0 * k * 1.5);
+            if (na > 170) na = 170;
+            d[0] = (unsigned char)std::min(255, (int)d[0] + (int)(c[2] * (double)na / 255.0));
+            d[1] = (unsigned char)std::min(255, (int)d[1] + (int)(c[1] * (double)na / 255.0));
+            d[2] = (unsigned char)std::min(255, (int)d[2] + (int)(c[0] * (double)na / 255.0));
+            d[3] = (unsigned char)na;
+        }
+    };
+
+    // 1) 电线：1px 深橄榄色，逐列画（保证连续）
+    for (int x = xa; x <= xb; ++x) {
+        double fx = (double)(x - xa) / (double)(xb - xa);
+        int y = (int)std::lround(wireY(fx));
+        put(x, y, 52, 68, 48);
+        if (dp > 1.2) put(x, y + 1, 40, 54, 38);
+    }
+
+    // 2) 灯泡：沿线均匀排
+    static const int kBulb[5][3] = {
+        { 240, 62, 52 }, { 255, 190, 70 }, { 82, 206, 118 },
+        { 96, 150, 250 }, { 246, 116, 176 }
+    };
+    const double gap = std::max(16.0, 28.0 * dp);
+    const double r = std::max(2.0, 3.1 * dp);
+    int idx = 0;
+    for (double px = (double)xa + gap * 0.5; px <= (double)xb; px += gap, ++idx) {
+        double fx = (px - xa) / (double)(xb - xa);
+        double wy = wireY(fx);
+        const int* c = kBulb[idx % 5];
+        double tw = 0.74 + 0.26 * std::sin(g_swayT * 2.3 + idx * 1.7);   // 各自呼吸，别同步闪
+        int bx = (int)std::lround(px);
+        int by = (int)std::lround(wy + 1.2 * dp + r);
+        // 灯座（挂在电线上的一小截）
+        int capN = std::max(1, (int)std::lround(1.1 * dp));
+        for (int k = 0; k < capN; ++k)
+            put(bx, (int)std::lround(wy) + 1 + k, 64, 62, 58);
+        // 光晕：两圈，外圈更淡
+        int gr = (int)std::lround(r * 3.4);
+        for (int dy = -gr; dy <= gr; ++dy)
+            for (int dx = -gr; dx <= gr; ++dx) {
+                double dd = std::sqrt((double)dx * dx + (double)dy * dy);
+                if (dd > gr) continue;
+                double q = 1.0 - dd / (double)gr;
+                addLight(bx + dx, by + dy, q * q * q * 0.55 * tw, c);
+            }
+        // 灯泡本体
+        int br = (int)std::lround(r);
+        for (int dy = -br; dy <= br; ++dy)
+            for (int dx = -br; dx <= br; ++dx) {
+                double dd = std::sqrt((double)dx * dx + (double)dy * dy);
+                if (dd > (double)br + 0.3) continue;
+                double k = tw * (dd > (double)br - 0.9 ? 0.72 : 1.0);
+                int R = (int)(c[0] * k + 40 * (1.0 - k));
+                int G = (int)(c[1] * k + 40 * (1.0 - k));
+                int B = (int)(c[2] * k + 40 * (1.0 - k));
+                if (dx == -1 && dy == -1) { R = std::min(255, R + 70); G = std::min(255, G + 70); B = std::min(255, B + 70); }
+                if (dx == -br + 1 && dy == -br + 1) { R = 255; G = 255; B = 255; }   // 一点高光，灯泡才"亮"
+                put(bx + dx, by + dy, R, G, B);
+            }
+    }
+}
+
 static void EnsureGardenBuffer(int W, int H) {
     if (W == g_gW && H == g_gH && g_gDib) return;
     if (g_gDib) {
@@ -3187,6 +3405,8 @@ static void UpdateGarden(double dt) {
                           phase, p.wet * 0.55);
         }
     }
+    // 彩灯串画在花之后：灯泡和光晕压在花前面，怎么种都看得见（圣诞套装开着才挂）
+    DrawGarland(W, H, g_dpi, bottomInset);
     // 水珠/水花画在花之后：不然整条水流都被花叶和草叶盖住，只剩"倒了个寂寞"
     UpdateBits(dt, H, bottomInset);
     DrawBits(W, H);
@@ -3918,6 +4138,27 @@ static bool PlanClimbSide(HWND hw, bool wantLeft, double* outSide, bool* outLeft
 static void OpenPanel();      // 设置面板（定义在后面）
 static void ClosePanel();
 
+// 前台窗口是不是"独占全屏"（游戏 / 全屏视频）——游戏模式据此整个躲起来
+static bool IsFullscreenForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    if (fg == g_sprite || fg == g_garden) return false;      // 自己不算
+    WCHAR cls[64] = { 0 };
+    GetClassNameW(fg, cls, 64);
+    if (!lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Shell_TrayWnd"))
+        return false;                                        // 桌面 / 任务栏不算
+    RECT r;
+    if (!GetWindowRect(fg, &r)) return false;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (!mon) return false;
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    const RECT m = mi.rcMonitor;
+    const int tol = 2;
+    return r.left <= m.left + tol && r.top <= m.top + tol &&
+           r.right >= m.right - tol && r.bottom >= m.bottom - tol;
+}
+
 static void Tick() {
     ULONGLONG now = GetTickCount64();
     TickCleanupOldBuild(now);
@@ -3932,6 +4173,21 @@ static void Tick() {
     if (g_xfT < 1.0) { g_xfT += dt / g_xfDur; if (g_xfT > 1.0) g_xfT = 1.0; }
 
     if (g_paused) { ShowWindow(g_sprite, SW_HIDE); HideGarden(); return; }
+
+    // 游戏模式：前台全屏（游戏 / 全屏视频）时整只躲起来，不挡画面也不抢焦点；退出来自己回来
+    if (g_gameMode) {
+        static ULONGLONG lastFsChk = 0;
+        static bool fsHide = false;
+        if (now - lastFsChk > 600) {
+            lastFsChk = now;
+            bool fs = IsFullscreenForeground();
+            if (fs != fsHide) {
+                fsHide = fs;
+                Log("game mode fullscreen=%d", fs ? 1 : 0);
+            }
+        }
+        if (fsHide) { ShowWindow(g_sprite, SW_HIDE); HideGarden(); return; }
+    }
 
     // 目标窗口轮询（400ms）；正在自己走回家/爬墙时别来抢，否则走一半就被拽回窗口上
     if (now - g_lastTargetCheck > 400 && now >= g_targetHoldUntil && !g_walkHome && !g_climbUp) {
@@ -5151,7 +5407,7 @@ static const COLORREF C_LEAFDK  = RGB(0x86, 0xB2, 0x5E);
 static int PDIP(int v) { return (int)std::lround(v * g_dpi / 96.0); }
 
 // 面板内的几个可点击区域（像素坐标）：0 小猫滑块 1 草坪滑块 2 花朵滑块 3 关闭 4 重置 5 圣诞套装
-static RECT g_pHit[6];
+static RECT g_pHit[8];        // 0/1/2 滑轨行 · 3 关闭 · 4 重置 · 5 圣诞套装 · 6 游戏模式 · 7 自启动
 static RECT g_pTrk[3];        // 三条滑轨
 static int  g_pDrag = -1;     // 正在拖的滑块
 static HWND g_panelHwnd = nullptr;   // 面板打开时那只猫待的窗口：重置针对它
@@ -5165,9 +5421,11 @@ static void PanelLayout(int W, int H) {
     g_pHit[0] = RECT{ PDIP(14), PDIP(78),  W - PDIP(14), PDIP(114) };
     g_pHit[1] = RECT{ PDIP(14), PDIP(142), W - PDIP(14), PDIP(178) };
     g_pHit[2] = RECT{ PDIP(14), PDIP(206), W - PDIP(14), PDIP(242) };
-    g_pHit[5] = RECT{ PDIP(16), PDIP(248), W - PDIP(16), PDIP(296) };   // 圣诞套装开关
+    g_pHit[5] = RECT{ PDIP(16), PDIP(258), W - PDIP(16), PDIP(306) };   // 圣诞套装开关
+    g_pHit[6] = RECT{ PDIP(16), PDIP(314), W - PDIP(16), PDIP(362) };   // 游戏模式
+    g_pHit[7] = RECT{ PDIP(16), PDIP(370), W - PDIP(16), PDIP(418) };   // 开机自启
     g_pHit[3] = RECT{ W - PDIP(92), H - PDIP(44), W - PDIP(20), H - PDIP(14) };
-    g_pHit[4] = RECT{ PDIP(22), PDIP(314), W - PDIP(22), PDIP(348) };   // 重置当前窗口的花朵
+    g_pHit[4] = RECT{ PDIP(22), PDIP(428), W - PDIP(22), PDIP(462) };   // 重置当前窗口的花朵
 }
 
 static HFONT MakeFont(int px, bool bold) {
@@ -5241,23 +5499,55 @@ static void DrawSprout(HDC dc, int cx, int cy, int s) {
     SelectObject(dc, os); DeleteObject(stem);
 }
 
-// 面板上的小圣诞帽图标：红帽身 + 白毛边 + 白绒球
+// 面板上的小图标：圣诞红衣（红毛衣 + 白毛领 + 两只袖子）
 static void DrawSantaHat(HDC dc, int cx, int cy, int s) {
-    // 帽身（歪一点的三角形）
-    POINT tri[3] = { { cx - s, cy + s / 2 }, { cx + s, cy + s / 2 }, { cx + s / 3, cy - s } };
     HBRUSH rb = CreateSolidBrush(RGB(0xDC, 0x4B, 0x3D));
+    HBRUSH wb = CreateSolidBrush(RGB(0xF7, 0xF4, 0xEC));
     HPEN rp = CreatePen(PS_SOLID, 1, C_LINE);
     HGDIOBJ ob = SelectObject(dc, rb), op = SelectObject(dc, rp);
-    Polygon(dc, tri, 3);
-    // 白毛边
-    HBRUSH wb = CreateSolidBrush(RGB(0xF7, 0xF4, 0xEC));
-    HGDIOBJ ob2 = SelectObject(dc, wb);
-    Ellipse(dc, cx - s, cy + s / 4, cx + s, cy + s);
-    // 绒球
-    int r2 = s / 2;
-    Ellipse(dc, cx + s / 3 - r2, cy - s - r2 / 2, cx + s / 3 + r2, cy - s + r2 * 3 / 2);
-    SelectObject(dc, ob2); SelectObject(dc, ob);
-    DeleteObject(rb); DeleteObject(rp); DeleteObject(wb);
+    // 衣身
+    Rectangle(dc, cx - s * 3 / 4, cy - s / 2, cx + s * 3 / 4, cy + s);
+    // 两只袖子
+    Ellipse(dc, cx - s - s / 2, cy - s / 3, cx - s * 3 / 4, cy + s / 2);
+    Ellipse(dc, cx + s * 3 / 4, cy - s / 3, cx + s + s / 2, cy + s / 2);
+    // 白毛领
+    SelectObject(dc, wb);
+    Ellipse(dc, cx - s * 3 / 4, cy - s, cx + s / 4, cy - s / 2 + s / 6);
+    SelectObject(dc, ob);
+    DeleteObject(rb); DeleteObject(wb); DeleteObject(rp);
+}
+
+// 面板上的小图标：游戏手柄（游戏模式）
+static void DrawGameIcon(HDC dc, int cx, int cy, int s) {
+    HBRUSH bb = CreateSolidBrush(RGB(0xC5, 0xE3, 0xD0));
+    HPEN bp = CreatePen(PS_SOLID, 1, C_LINE);
+    HGDIOBJ ob = SelectObject(dc, bb), op = SelectObject(dc, bp);
+    RoundRect(dc, cx - s, cy - s * 2 / 3, cx + s, cy + s * 2 / 3, s, s);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(bb); DeleteObject(bp);
+    HPEN dp = CreatePen(PS_SOLID, 2, C_INK);
+    HGDIOBJ od = SelectObject(dc, dp);
+    MoveToEx(dc, cx - s / 2, cy, nullptr); LineTo(dc, cx - s / 6, cy);
+    MoveToEx(dc, cx - s / 3, cy - s / 5, nullptr); LineTo(dc, cx - s / 3, cy + s / 5);
+    HBRUSH b2 = CreateSolidBrush(C_INK);
+    HGDIOBJ o2 = SelectObject(dc, b2);
+    int r2 = std::max(1, s / 5);
+    Ellipse(dc, cx + s / 4 - r2, cy - s / 5 - r2, cx + s / 4 + r2, cy - s / 5 + r2);
+    Ellipse(dc, cx + s / 2 - r2, cy + s / 9 - r2, cx + s / 2 + r2, cy + s / 9 + r2);
+    SelectObject(dc, o2); DeleteObject(b2);
+    SelectObject(dc, od); DeleteObject(dp);
+}
+
+// 面板上的小图标：电源符号（开机自启）
+static void DrawPowerIcon(HDC dc, int cx, int cy, int s) {
+    HPEN pn = CreatePen(PS_SOLID, 2, C_LEAFDK);
+    HGDIOBJ op = SelectObject(dc, pn);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, cx - s, cy - s + s / 4, cx + s, cy + s + s / 4);
+    MoveToEx(dc, cx, cy - s - s / 5, nullptr);
+    LineTo(dc, cx, cy - s / 6);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(pn);
 }
 
 static void DrawPanel() {
@@ -5305,38 +5595,39 @@ static void DrawPanel() {
     Row(1, L"草坪（浓密 / 高度）", vs[1], g_lawn, C_STRAWDK);
     Row(2, L"花朵大小", vs[2], (g_plantMul - kPlantMin) / (kPlantMax - kPlantMin), C_LEAFDK);
 
-    // 分隔 + 圣诞套装开关 + 「重置当前窗口的花朵」
+    // 分隔 + 三张开关卡片（圣诞套装 / 游戏模式 / 开机自启）+ 「重置当前窗口的花朵」
     {
         HPEN pn = CreatePen(PS_SOLID, 1, RGB(0xE0, 0xD0, 0xB6));
         HGDIOBJ op = SelectObject(g_pDC, pn);
-        MoveToEx(g_pDC, PDIP(22), PDIP(302), nullptr);
-        LineTo(g_pDC, W - PDIP(22), PDIP(302));
+        MoveToEx(g_pDC, PDIP(22), PDIP(248), nullptr);
+        LineTo(g_pDC, W - PDIP(22), PDIP(248));
         SelectObject(g_pDC, op); DeleteObject(pn);
 
-        // 圣诞套装：卡片 + 右边拨动开关
-        RECT c = g_pHit[5];
-        bool on = g_santa;
-        bool hot = (g_pHover == 5);
-        RR(g_pDC, c, PDIP(12),
-           on ? RGB(0xFB, 0xE7, 0xE2) : (hot ? RGB(0xFF, 0xF1, 0xD6) : C_PAPER2),
-           on ? RGB(0xC9, 0x54, 0x46) : RGB(0xDD, 0xC9, 0xAB), on ? 2 : 1);
-        DrawSantaHat(g_pDC, c.left + PDIP(20), (c.top + c.bottom) / 2, PDIP(9));
-        {
-            HFONT f = MakeFont(PDIP(13), true);
-            HGDIOBJ o = SelectObject(g_pDC, f);
-            SetTextColor(g_pDC, C_INK);
-            RECT tr2 = { c.left + PDIP(38), c.top + PDIP(4), c.right - PDIP(96), c.top + PDIP(26) };
-            DrawTextW(g_pDC, L"圣诞套装", -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            HFONT fs2 = MakeFont(PDIP(11), false);
-            HGDIOBJ o2 = SelectObject(g_pDC, fs2);
-            SetTextColor(g_pDC, on ? RGB(0x9C, 0x3E, 0x34) : C_INK2);
-            RECT sr2 = { c.left + PDIP(38), c.top + PDIP(24), c.right - PDIP(96), c.top + PDIP(44) };
-            DrawTextW(g_pDC, on ? L"已换上圣诞帽和圣诞衣" : L"勾上才换圣诞帽和圣诞衣", -1, &sr2,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(g_pDC, o2); DeleteObject(fs2);
-            SelectObject(g_pDC, o); DeleteObject(f);
-        }
-        {
+        auto Card = [&](int idx, int icon, const WCHAR* title, const WCHAR* subOn,
+                        const WCHAR* subOff, bool on) {
+            RECT c = g_pHit[idx];
+            bool hot = (g_pHover == idx);
+            RR(g_pDC, c, PDIP(12),
+               on ? RGB(0xFB, 0xE7, 0xE2) : (hot ? RGB(0xFF, 0xF1, 0xD6) : C_PAPER2),
+               on ? RGB(0xC9, 0x54, 0x46) : RGB(0xDD, 0xC9, 0xAB), on ? 2 : 1);
+            int cyi = (c.top + c.bottom) / 2;
+            if (icon == 0)      DrawSantaHat(g_pDC, c.left + PDIP(20), cyi, PDIP(9));
+            else if (icon == 1) DrawGameIcon(g_pDC, c.left + PDIP(20), cyi, PDIP(9));
+            else                DrawPowerIcon(g_pDC, c.left + PDIP(20), cyi, PDIP(10));
+            {
+                HFONT f = MakeFont(PDIP(13), true);
+                HGDIOBJ o = SelectObject(g_pDC, f);
+                SetTextColor(g_pDC, C_INK);
+                RECT tr2 = { c.left + PDIP(38), c.top + PDIP(4), c.right - PDIP(96), c.top + PDIP(26) };
+                DrawTextW(g_pDC, title, -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                HFONT fs2 = MakeFont(PDIP(11), false);
+                HGDIOBJ o2 = SelectObject(g_pDC, fs2);
+                SetTextColor(g_pDC, on ? RGB(0x9C, 0x3E, 0x34) : C_INK2);
+                RECT sr2 = { c.left + PDIP(38), c.top + PDIP(24), c.right - PDIP(96), c.top + PDIP(44) };
+                DrawTextW(g_pDC, on ? subOn : subOff, -1, &sr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(g_pDC, o2); DeleteObject(fs2);
+                SelectObject(g_pDC, o); DeleteObject(f);
+            }
             int cy = (c.top + c.bottom) / 2;
             RECT sw = { c.right - PDIP(76), cy - PDIP(13), c.right - PDIP(16), cy + PDIP(13) };
             RR(g_pDC, sw, PDIP(13),
@@ -5350,7 +5641,10 @@ static void DrawPanel() {
             Ellipse(g_pDC, kx - kr, cy - kr, kx + kr, cy + kr);
             SelectObject(g_pDC, ob); SelectObject(g_pDC, op2);
             DeleteObject(br); DeleteObject(pn2);
-        }
+        };
+        Card(5, 0, L"圣诞套装", L"红衣 + 围巾 + 窗台灯串", L"勾上才换红衣、挂灯串", g_santa);
+        Card(6, 1, L"游戏模式", L"全屏游戏时自动躲起来", L"全屏也不躲（默认）", g_gameMode);
+        Card(7, 2, L"开机自启", L"下次开机自动启动", L"开机不启动（默认）", g_autoStart);
 
         bool flash = (g_resetFlash != 0) && (GetTickCount64() - g_resetFlash < 1500);
         Pill(g_pDC, g_pHit[4], flash ? L"已重置 ✓" : L"重置当前窗口的花朵", true, g_pHover == 4);
@@ -5409,7 +5703,7 @@ static void PushPanel(int x, int y) {
 
 static void OpenPanel() {
     if (!g_panel) return;
-    g_pW = PDIP(316); g_pH = PDIP(404);
+    g_pW = PDIP(316); g_pH = PDIP(520);
     g_panelHwnd = (g_jobWin && IsWindow(g_jobWin)) ? g_jobWin
                  : ((g_target && IsWindow(g_target)) ? g_target : g_gardenWin);
     if (g_pDib) { if (g_pOld) SelectObject(g_pDC, g_pOld); DeleteObject(g_pDib); g_pDib = nullptr; }
@@ -5508,7 +5802,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         int hv = -1;
-        for (int i = 0; i < 6; ++i) { POINT p = { x, y }; if (PtInRect(&g_pHit[i], p)) { hv = i; break; } }
+        for (int i = 0; i < 8; ++i) { POINT p = { x, y }; if (PtInRect(&g_pHit[i], p)) { hv = i; break; } }
         if (hv != g_pHover) { g_pHover = hv; DrawPanel(); RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top); }
         return 0;
     }
@@ -5543,6 +5837,23 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DrawPanel();
             RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top);
             Log("santa toggle -> %d", g_santa ? 1 : 0);
+            return 0;
+        }
+        if (PtInRect(&g_pHit[6], p)) {
+            g_gameMode = !g_gameMode;
+            SaveConfig();
+            DrawPanel();
+            RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top);
+            Log("game mode -> %d", g_gameMode ? 1 : 0);
+            return 0;
+        }
+        if (PtInRect(&g_pHit[7], p)) {
+            g_autoStart = !g_autoStart;
+            SaveConfig();
+            ApplyAutoStart();
+            DrawPanel();
+            RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top);
+            Log("autostart -> %d", g_autoStart ? 1 : 0);
             return 0;
         }
         return 0;
@@ -5833,7 +6144,7 @@ static void OpenFlowerPicker(int idx, int sx, int sy) {
     g_fpHover = -1;
     g_fpWarn = false;
 
-    g_fpW = PDIP(360); g_fpH = PDIP(272);
+    g_fpW = PDIP(360); g_fpH = PDIP(358);
     if (g_fpDib) { if (g_fpOld) SelectObject(g_fpDC, g_fpOld); DeleteObject(g_fpDib); g_fpDib = nullptr; }
     BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -5877,7 +6188,7 @@ static void OpenPlantPicker(double u, int sx, int sy) {
     g_fpHover = -1;
     g_fpWarn = false;
 
-    g_fpW = PDIP(360); g_fpH = PDIP(272);
+    g_fpW = PDIP(360); g_fpH = PDIP(358);
     if (g_fpDib) { if (g_fpOld) SelectObject(g_fpDC, g_fpOld); DeleteObject(g_fpDib); g_fpDib = nullptr; }
     BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -6500,6 +6811,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     LoadBflyArt();
     g_dpi = MonitorDpi(nullptr);
     LoadConfig();               // 读用户存档的尺寸档位
+    ApplyAutoStart();           // 开机自启：按存档把 HKCU 的 Run 项对齐（默认是删掉）
     ApplyScales();              // 按档位 + DPI 重建所有缩放图
     BuildFlowerThumbs();        // 趁还没有窗口，先把种花卡片的小图缩放好：
                                 // 第一次右键草坪就不用现场算（省掉 ~100ms 卡顿）
